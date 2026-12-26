@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Piano Tutor</title>
+<meta name="claude:search" content="A piano learning app with a placement test, graded lessons, generated practice, songs and a progress page. You play on the on-screen keys, a computer keyboard, a MIDI keyboard or a microphone where the browser allows it.">
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+/* layout: header tabs, one lesson column, staff above a full-width keyboard */
+:root{--bg:#f3f5fb;--card:#fff;--ink:#1b2140;--mute:#5a6285;--line:#d5daec;--accent:#3346c9;--on:#fff;--good:#117a4b;--bad:#b3261e;--hint:#ffc93c;--font:"Atkinson Hyperlegible Next",Verdana,serif;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#11142a;--card:#1b1f3b;--ink:#eef0fb;--mute:#aab1d4;--line:#343a62;--accent:#98a6ff;--on:#11142a;--good:#5fd39b;--bad:#ff8a80;--hint:#e0a800;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#11142a;--card:#1b1f3b;--ink:#eef0fb;--mute:#aab1d4;--line:#343a62;--accent:#98a6ff;--on:#11142a;--good:#5fd39b;--bad:#ff8a80;--hint:#e0a800;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 var(--font)}
+body.young{font-size:20px}
+.wrap{max-width:980px;margin:auto;padding:16px}
+header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+header h1{font-size:1.35rem;margin:0 auto 0 0}
+h2{font-size:1.25rem;margin:0 0 8px}h3{font-size:1.05rem;margin:20px 0 8px}
+button,select,input{font:inherit;color:inherit;background:var(--card);border:1.5px solid var(--line);border-radius:10px;padding:8px 14px}
+button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--accent)}
+button.primary,button[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:var(--on)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}
+.mute{color:var(--mute);font-size:.9em}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+.tile{text-align:left;display:flex;flex-direction:column;gap:4px}
+.bar{height:8px;background:var(--line);border-radius:9px;overflow:hidden}.bar i{display:block;height:100%;background:var(--good)}
+#staff{overflow-x:auto;background:#fff;color:#1b2140;border:1px solid var(--line);border-radius:12px;margin:10px 0}
+#fb{min-height:3em;font-weight:600}.good{color:var(--good)}.bad{color:var(--bad)}
+#kbwrap{overflow-x:auto;margin-top:12px;padding-bottom:6px}
+#kb{position:relative;height:170px;min-width:760px;user-select:none;touch-action:pan-x}
+.key{position:absolute;top:0;border:1px solid #333;border-radius:0 0 6px 6px;padding:0;display:flex;align-items:flex-end;justify-content:center;font-size:12px;touch-action:none}
+.key.w{height:170px;background:#fff;color:#222}.key.b{height:105px;background:#222;color:#fff;z-index:2}
+.key.hint{background:var(--hint);color:#000}.key.down{background:var(--accent);color:var(--on)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header><h1>Piano Tutor</h1>
+<button id="navLearn">Learn</button><button id="navVideo">Video lessons</button><button id="navSongs">Songs</button><button id="navProg">Progress</button><button id="navSet">Setup</button></header>
+<main id="main" class="card">Loading your progress…</main>
+<div id="kbwrap" hidden><div id="kb"></div></div>
+<p class="mute" id="status"></p>
+</div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), main=$("main");
+const esc=s=>String(s).replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
+const NAMES=["C","C♯","D","D♯","E","F","F♯","G","G♯","A","A♯","B"];
+const name=m=>NAMES[m%12], full=m=>name(m)+(Math.floor(m/12)-1);
+const LO=48,HI=84;
+const KEY="piano-tutor-v1";
+
+/* ---------- state ---------- */
+const fresh=()=>({v:1,updated:0,p:null,skills:{},lessons:{},secs:0,days:[],gen:0,slips:{}});
+let S=fresh(), dbDoc=null, saveT=0, saveMsg="Saved in this browser only.";
+const valid=o=>o&&o.v===1&&typeof o.lessons==="object"&&typeof o.skills==="object"&&Array.isArray(o.days);
+function save(){S.updated=Date.now();try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){saveMsg="This browser is blocking local saving."}
+ clearTimeout(saveT);saveT=setTimeout(async()=>{if(!dbDoc)return;try{await dbDoc.set(JSON.parse(JSON.stringify(S)));saveMsg="Saved to your account."}catch(e){saveMsg="Account save failed. Saved in this browser."}status()},800)}
+async function load(){
+ try{const o=JSON.parse(localStorage.getItem(KEY));if(valid(o))S=o}catch(e){}
+ if(window.claude&&window.claude.use){try{
+  const [db,user]=await Promise.race([Promise.all([window.claude.use("db"),window.claude.use("user")]),new Promise(r=>setTimeout(()=>r([null,null]),6000))]);
+  if(db&&user){const d=db.doc("data/users/"+(await user.id())+"/progress");const snap=await d.get();dbDoc=d;saveMsg="Progress syncs to your account.";
+   if(snap.exists){const o=JSON.parse(JSON.stringify(snap.data()));if(valid(o)&&o.updated>S.updated)S=o}}
+ }catch(e){}}
+}
+function status(){$("status").textContent=saveMsg+" Input: "+(midiOn?"MIDI, ":"")+(micOn?"microphone, ":"")+"on-screen keys, computer keys A to ; (Z / X change octave)."}
+
+/* ---------- sound ---------- */
+let ac=null,quietUntil=0;
+function audio(){if(!ac)ac=new (window.AudioContext||window.webkitAudioContext)();if(ac.state==="suspended")ac.resume();return ac}
+function tone(m,dur=.5,when=0,vol=.25){const a=audio(),t=a.currentTime+when,g=a.createGain();g.connect(a.destination);
+ g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(vol,t+.01);g.gain.exponentialRampToValueAtTime(.001,t+dur+.3);
+ [[1,1,"triangle"],[2,.25,"sine"],[3,.08,"sine"]].forEach(([h,l,type])=>{const o=a.createOscillator(),k=a.createGain();o.type=type;o.frequency.value=440*Math.pow(2,(m-69)/12)*h;k.gain.value=l;o.connect(k);k.connect(g);o.start(t);o.stop(t+dur+.35)})}
+function click(when,strong){tone(strong?96:91,.03,when,.12)}
+
+/* ---------- keyboard ---------- */
+const keyEls={};let octShift=0,onNote=null;
+function buildKb(){const kb=$("kb");const whites=[];for(let m=LO;m<=HI;m++)if(!name(m).includes("♯"))whites.push(m);
+ const w=100/whites.length;let i=0;
+ for(let m=LO;m<=HI;m++){const black=name(m).includes("♯"),b=document.createElement("button");b.className="key "+(black?"b":"w");b.setAttribute("aria-label",full(m));
+  if(black){b.style.left=(i*w-w*.3)+"%";b.style.width=w*.6+"%"}else{b.style.left=i*w+"%";b.style.width=w+"%";i++}
+  b.addEventListener("pointerdown",e=>{e.preventDefault();play(m,"screen")});
+  b.addEventListener("keydown",e=>{if((e.key==="Enter"||e.key===" ")&&!e.repeat){e.preventDefault();play(m,"screen")}});
+  keyEls[m]=b;kb.appendChild(b)}}
+function labels(show){for(let m=LO;m<=HI;m++)keyEls[m].textContent=show&&!name(m).includes("♯")?(m===60?"Middle C":name(m)):""}
+function hint(list){Object.values(keyEls).forEach(k=>k.classList.remove("hint"));(list||[]).forEach(m=>keyEls[m]&&keyEls[m].classList.add("hint"))}
+function flash(m){const k=keyEls[m];if(!k)return;k.classList.add("down");setTimeout(()=>k.classList.remove("down"),200)}
+let lastVel=0,onPedal=null;
+function play(m,src){if(src==="screen"||src==="pc")tone(m);flash(m);if(onNote)onNote(m,performance.now()-(src==="mic"?150:0),src)}
+const PC="awsedftgyhujkolp;";
+addEventListener("keydown",e=>{if(e.repeat||e.ctrlKey||e.metaKey||e.altKey||/INPUT|SELECT/.test(e.target.tagName))return;const k=e.key.toLowerCase();
+ if(k==="z")octShift=Math.max(-1,octShift-1);else if(k==="x")octShift=Math.min(1,octShift+1);else{const i=PC.indexOf(k);if(i>=0){const m=60+i+12*octShift;if(m>=LO&&m<=HI)play(m,"pc")}}});
+
+/* ---------- MIDI and microphone ---------- */
+let midiOn=false,micOn=false;
+async function startMidi(){if(!navigator.requestMIDIAccess)return "This browser has no MIDI support. Use Chrome or Edge on a computer.";
+ try{const a=await navigator.requestMIDIAccess();const bind=()=>{let n=0;a.inputs.forEach(i=>{n++;i.onmidimessage=e=>{const [s,m,v]=e.data;if((s&240)===144&&v>0){lastVel=v;play(m,"midi")}else if((s&240)===176&&m===64){if(v>63&&!i.pedal&&onPedal)onPedal();i.pedal=v>63}}});midiOn=n>0;status();return n};
+  a.onstatechange=bind;return bind()?"MIDI keyboard connected. Press a key to test it.":"MIDI allowed, but no keyboard found. Plug it in."}
+ catch(e){return "MIDI is blocked here. Download the app file and open it in Chrome."}}
+/* ---------- microphone: noise filtering and chord detection ---------- */
+const FFTN=8192;
+function spectrum(x){const n=x.length,re=new Float32Array(n),im=new Float32Array(n);
+ for(let i=0,j=0;i<n;i++){re[j]=x[i]*(.5-.5*Math.cos(2*Math.PI*i/(n-1)));let b=n>>1;while(b&&(j&b)){j^=b;b>>=1}j|=b}
+ for(let len=2;len<=n;len<<=1){const a=-2*Math.PI/len,wr=Math.cos(a),wi=Math.sin(a);
+  for(let i=0;i<n;i+=len){let cr=1,ci=0;for(let k=0;k<len/2;k++){const p=i+k,q=p+len/2,vr=re[q]*cr-im[q]*ci,vi=re[q]*ci+im[q]*cr;re[q]=re[p]-vr;im[q]=im[p]-vi;re[p]+=vr;im[p]+=vi;const t=cr*wr-ci*wi;ci=cr*wi+ci*wr;cr=t}}}
+ const mag=new Float32Array(n/2);for(let i=0;i<n/2;i++)mag[i]=Math.hypot(re[i],im[i])*4/n;return mag}
+/* Returns the notes sounding now as [{m,amp}]. noise = the room's spectrum, or null. */
+function detect(mag,sr,noise){const hz=sr/FFTN,top=Math.min(mag.length-2,Math.ceil(5000/hz)),c=new Float32Array(top+1);
+ for(let i=1;i<=top;i++)c[i]=Math.max(0,mag[i]-(noise?noise[i]*2:0));
+ /* keep only sharp peaks: piano strings make narrow peaks, hiss and most room noise do not */
+ const peaks=[];for(let i=Math.floor(100/hz);i<top;i++){if(c[i]<.002||c[i]<c[i-1]||c[i]<=c[i+1])continue;
+  let s=0,k=0;for(let j=Math.max(1,i-24);j<=Math.min(top,i+24);j++)if(Math.abs(j-i)>3){s+=mag[j];k++}
+  if(c[i]<4*s/k)continue;const a=mag[i-1],b=mag[i],d=mag[i+1],den=a-2*b+d;peaks.push({f:(i+(den?.5*(a-d)/den:0))*hz,a:c[i]})}
+ if(!peaks.length)return [];
+ const max=Math.max(...peaks.map(p=>p.a)),found=[],W=[1,.6,.4,.25,.15];
+ const near=f=>peaks.filter(p=>Math.abs(1200*Math.log2(p.f/f))<40).sort((a,b)=>b.a-a.a)[0];
+ while(found.length<4){let best=null;
+  for(let m=48;m<=96;m++){if(found.some(x=>x.m===m))continue;const f0=440*Math.pow(2,(m-69)/12),p=near(f0);if(!p||p.a<max*.18)continue;
+   let s=0;W.forEach((w,h)=>{const q=near(f0*(h+1));if(q)s+=w*q.a});if(!best||s>best.s)best={m,s,f0,amp:p.a}}
+  if(!best||(found.length&&best.s<found[0].s*.25))break;found.push(best);
+  for(let h=1;h<=8;h++){const q=near(best.f0*h);if(q)q.a*=h===1?0:.15}}
+ return found.map(x=>({m:x.m,amp:x.amp}))}
+/* Turns frames into key presses: a note must appear twice, and counts again only if it gets louder. */
+function tracker(){const held=new Map(),seen=new Map();
+ return notes=>{const out=[],now=new Set(notes.map(n=>n.m));
+  for(const {m,amp} of notes){const h=held.get(m);
+   if(h){h.gone=0;if(amp>h.low*1.7&&amp>h.last*1.15){out.push(m);h.low=amp}else h.low=Math.min(h.low,amp);h.last=amp}
+   else{const n=(seen.get(m)||0)+1;seen.set(m,n);if(n>=2){out.push(m);held.set(m,{low:amp,last:amp,gone:0})}}}
+  for(const m of seen.keys())if(!now.has(m))seen.delete(m);
+  for(const [m,h] of held)if(!now.has(m)&&++h.gone>=4)held.delete(m);
+  return out}}
+let noise=null,calib=null;
+function calibrate(){calib=[]}
+async function startMic(){if(micOn){calibrate();return "Measuring room noise again. Stay quiet for 2 seconds."}
+ try{const st=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+  const a=audio(),an=a.createAnalyser();an.fftSize=FFTN;
+  const hp=a.createBiquadFilter(),lp=a.createBiquadFilter();hp.type="highpass";hp.frequency.value=100;lp.type="lowpass";lp.frequency.value=4500;
+  a.createMediaStreamSource(st).connect(hp);hp.connect(lp);lp.connect(an);
+  const buf=new Float32Array(FFTN);let track=tracker();micOn=true;calibrate();status();
+  setInterval(()=>{if(performance.now()<quietUntil){track=tracker();return}
+   an.getFloatTimeDomainData(buf);const mag=spectrum(buf);
+   if(calib){calib.push(mag);if(calib.length>=30){noise=mag.map((_,i)=>{const v=calib.map(s=>s[i]).sort((x,y)=>x-y);return v[20]});calib=null;if($("fb")&&$("midi"))$("fb").textContent="Ready. Play a note or a chord."}return}
+   let r=0;for(let i=FFTN-2048;i<FFTN;i++)r+=buf[i]*buf[i];
+   track(Math.sqrt(r/2048)<.004?[]:detect(mag,a.sampleRate,noise)).forEach(m=>play(m,"mic"))},60);
+  return "Stay quiet for 2 seconds while the room noise is measured."}
+ catch(e){return "Microphone is blocked here. Download the app file and open it in Chrome."}}
+
+/* ---------- notation ---------- */
+const STEP=[0,0,1,1,2,3,3,4,4,5,5,6];
+const dia=m=>(Math.floor(m/12)-1)*7+STEP[m%12];
+/* ev: {n:[midi],sp:[spelling],d:beats,f:finger} */
+function staff(events,cur,opts={}){const all=events.flatMap(e=>e.n);if(!all.length)return "";
+ const useT=all.some(m=>m>=60),useB=all.some(m=>m<60),gap=6,meter=opts.meter||4;
+ const tTop=40,bTop=useT?140:40,H=(useT&&useB)?230:130;
+ let x=70,out="",beat=meter-(opts.pickup||meter);const xs=[];
+ events.forEach((e,i)=>{if(i&&Math.abs(beat/meter-Math.round(beat/meter))<.01){out+=`<line x1="${x-14}" x2="${x-14}" y1="${useT?tTop:bTop}" y2="${(useB?bTop:tTop)+48}" stroke="#888"/>`}xs.push(x);x+=Math.max(28,e.d*40);beat+=e.hold||e.d});
+ const W=Math.max(x+20,320);let lines="";
+ const five=(top,clef)=>{for(let i=0;i<5;i++)lines+=`<line x1="8" x2="${W-8}" y1="${top+i*12}" y2="${top+i*12}" stroke="#999"/>`;lines+=`<text x="12" y="${top+(clef==="t"?40:32)}" font-size="${clef==="t"?52:40}" fill="#1b2140">${clef==="t"?"𝄞":"𝄢"}</text>`};
+ if(useT)five(tTop,"t");if(useB)five(bTop,"b");
+ events.forEach((e,i)=>{const col=i<cur?"#117a4b":i===cur?"#3346c9":"#1b2140";
+  if(e.rest)out+=`<text x="${xs[i]}" y="${(useT?tTop:bTop)+34}" text-anchor="middle" font-size="30" fill="${col}">${e.d>=4?"𝄻":e.d>=2?"𝄼":e.d>=1?"𝄽":"𝄾"}</text>`;
+  e.n.forEach((m,j)=>{const sp=e.sp?e.sp[j]:name(m).replace("♯","#")+(Math.floor(m/12)-1),acc=sp.slice(1,-1),tre=m>=60,base=tre?dia(64):dia(43),top=tre?tTop:bTop,
+    y=top+48-(+sp.slice(-1)*7+LET.indexOf(sp[0])-base)*gap,cx=xs[i];
+   for(let ly=top+60;ly<=y;ly+=12)out+=`<line x1="${cx-11}" x2="${cx+11}" y1="${ly}" y2="${ly}" stroke="#555"/>`;
+   for(let ly=top-12;ly>=y;ly-=12)out+=`<line x1="${cx-11}" x2="${cx+11}" y1="${ly}" y2="${ly}" stroke="#555"/>`;
+   out+=`<ellipse cx="${cx}" cy="${y}" rx="7" ry="5.4" fill="${e.d>=2&&!e.rest?"#fff":col}" stroke="${col}" stroke-width="2"/>`;
+   if(acc)out+=`<text x="${cx-20}" y="${y+6}" font-size="${acc[0]==="b"?20:18}" fill="${col}">${({"#":"♯","##":"𝄪",b:"♭",bb:"𝄫"})[acc]}</text>`;
+   if(e.d<4){const stemUp=y>top+24,sx=stemUp?cx+6.5:cx-6.5,ey=y+(stemUp?-34:34),flag=o=>`<path d="M${sx} ${o}q11 ${stemUp?8:-8} 7 ${stemUp?20:-20}" fill="none" stroke="${col}" stroke-width="2"/>`;
+    out+=`<line x1="${sx}" x2="${sx}" y1="${y}" y2="${ey}" stroke="${col}" stroke-width="1.6"/>`;
+    if(e.d<1)out+=flag(ey);if(e.d<.3)out+=flag(ey+(stemUp?7:-7));
+    if(Math.abs(e.d-1/3)<.01)out+=`<text x="${sx}" y="${ey+(stemUp?-4:14)}" font-size="13" fill="${col}">3</text>`}
+   if([.75,1.5,3].includes(e.d))out+=`<circle cx="${cx+13}" cy="${y-3}" r="2.3" fill="${col}"/>`});
+  if(opts.names&&e.n.length&&!e.rest)out+=`<text x="${xs[i]}" y="${H-6-(i%2&&e.d<.6?14:0)}" text-anchor="middle" font-size="13" fill="${col}">${e.n.map((m,j)=>e.sp?pretty(e.sp[j]):name(m)).join(" ")}</text>`;
+  if(opts.fingers&&e.f)out+=`<text x="${xs[i]}" y="16" text-anchor="middle" font-size="13" fill="${col}">${e.f}</text>`});
+ return `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Music: ${events.map(e=>e.rest?"rest":e.n.map(full).join(" and ")).join(", ")}">${lines}${out}</svg>`}
+
+/* ---------- curriculum ---------- */
+const M={C:0,D:2,E:4,F:5,G:7,A:9,B:11};
+const LET="CDEFGAB";
+const midiOf=s=>{const q=/^([A-G])(#{0,2}|b{0,2})(\d)$/.exec(s);return 12*(+q[3]+1)+M[q[1]]+(q[2][0]==="#"?q[2].length:-q[2].length)};
+/* "C4 E4:2 C3+E3+G3:4" */
+const seq=s=>s.trim().split(/\s+/).map(t=>{const [ns,d]=t.split(":"),sp=ns.split("+");if(ns==="R")return{n:[],sp:[],rest:true,d:d?+d:1};return{n:sp.map(x=>midiOf(x)),sp,d:d?+d:1}});
+const L=[];
+const lesson=(unit,id,title,skill,text,alt,type,data,extra={})=>L.push({unit,id,title,skill,text,alt,type,data,...extra});
+const U=["Start here","Treble notes","Rhythm","Left hand","Both hands","Scales and keys","Intervals and chords","Expression and ear"];
+lesson(0,"posture","Sitting and hands","technique","Sit on the front half of the bench, feet flat. Forearms level with the keys. Fingers curved, as if holding a ball.","Drop your arms to your sides. Notice how your fingers curl. Keep that shape and lift your hands to the keys.","check",["My feet are flat or on a stool","My wrists are level, not sagging","My fingers are curved","My shoulders are relaxed"]);
+lesson(0,"fingers","Finger numbers","technique","Thumbs are 1. Then 2, 3, 4, and the little finger is 5. Both hands count this way.","Hold up both hands. Wiggle each thumb and say one. Keep counting outward.","quiz",[["Which finger is number 1?",["Thumb","Little finger","Middle finger"],0],["Which finger is number 3?",["Ring finger","Middle finger","Pointer finger"],1],["Which finger is number 5?",["Thumb","Ring finger","Little finger"],2]]);
+lesson(0,"findC","Find C","keyboard","Black keys come in groups of two and three. C is the white key just left of a group of two.","Find any pair of black keys. Put a finger on the left one, then slide down to the white key beside it.","play",seq("C4 C3 C5 C4"),{fingers:false});
+lesson(0,"cde","C, D and E","keyboard","D sits between the two black keys. E is just right of them. Right hand: thumb on C, one finger per key.","Say the letters while you play: C, D, E. Then back down.","play",seq("C4 D4 E4 D4 C4 E4 D4 C4:2"),{f:"12321321"});
+lesson(0,"fgab","F, G, A and B","keyboard","F is just left of the group of three black keys. G, A and B follow it.","Find the three black keys. F is the white key before the first one. Count up the alphabet, and after G comes A.","play",seq("F4 G4 A4 B4 C5 B4 A4 G4 F4:2"));
+lesson(1,"c5","Five-finger position","treble","Middle C hangs on its own short line below the staff. Keep fingers 1 to 5 over C D E F G.","Notes that go up the page go right on the keys. Step from a line to a space means the next key.","play",seq("C4 D4 E4 F4 G4 F4 E4 D4 C4:4"),{f:"123454321"});
+lesson(1,"lines","Line notes","treble","The treble staff lines, bottom to top, are E, G, B, D, F.","Start at the bottom line, E. Each next line skips one letter.","play",seq("E4 G4 B4 D5 F5 D5 B4 G4 E4"));
+lesson(1,"spaces","Space notes","treble","The spaces spell FACE from bottom to top.","The lowest space is F. Say F, A, C, E as you point upward.","play",seq("F4 A4 C5 E5 C5 A4 F4:2"));
+lesson(2,"beats","Count the beat","rhythm","A quarter note lasts 1 beat, a half note 2, a whole note 4. Tap once at the start of each note.","Count 1 2 3 4 out loud, evenly. Tap on a number only when a new note begins.","tap",[1,1,1,1,2,2,4]);
+lesson(2,"eighths","Eighth notes","rhythm","Two eighth notes share one beat. Count them as 1 and.","Say 'walk' for a quarter note and 'run-ning' for two eighths.","tap",[1,1,.5,.5,1,.5,.5,.5,.5,2]);
+lesson(2,"dotted","Dotted notes","rhythm","A dot adds half of the note again. A dotted quarter is 1 and a half beats.","For a dotted quarter plus eighth, count 1 and 2, then tap again on the 'and'.","tap",[1.5,.5,1,1,3,1]);
+lesson(3,"leftC","Left hand: C position","bass","Left little finger goes on the C below middle C. Fingers 5 4 3 2 1 cover C D E F G.","Bass clef marks the lower notes. Start with finger 5 and walk toward your thumb.","play",seq("C3 D3 E3 F3 G3 F3 E3 D3 C3:4"),{f:"543212345"});
+lesson(3,"bassRead","Read bass notes","bass","Bass lines, bottom to top, are G, B, D, F, A. The spaces are A, C, E, G.","The two dots of the bass clef surround the F line. Count from F.","play",seq("C3 E3 G3 B3 A3 F3 D3 C3:2"));
+lesson(4,"together","Hands take turns","hands","The left hand holds its place while the right hand moves. Watch both staves.","Set both hands on C position before the first note. Move only the fingers.","play",seq("C3 C4 D4 E4 G3 G4 F4 E4 C3 D4 C4:2"));
+lesson(4,"both","Hands together","hands","Notes stacked in one column are played at the same time.","Try each hand alone with the Hand menu, then play both slowly.","play",seq("C3+E4 D4 G3+E4 F4 C3+G4:2 G3+D4:2 C3+C4:4"));
+lesson(5,"cscale","C major scale","scales","Play 1 2 3, tuck the thumb under to F, then 1 2 3 4 5.","The thumb passes under finger 3. Practice just E then F until it is smooth.","play",seq("C4 D4 E4 F4 G4 A4 B4 C5 B4 A4 G4 F4 E4 D4 C4:2"),{f:"123123454321321"});
+lesson(5,"gscale","G major and F sharp","scales","G major uses one black key, F sharp. A sharp means the next key to the right.","Every time you would play F, play the black key just above it.","play",seq("G4 A4 B4 C5 D5 E5 F#5 G5 F#5 E5 D5 C5 B4 A4 G4:2"));
+lesson(5,"keysig","Key signatures","theory","A sharp written at the start of a line applies to every note of that letter.","Read the start of the line before you play, like reading the rules of a game.","quiz",[["A key signature with one sharp, F sharp, is which major key?",["C major","G major","F major"],1],["How many sharps or flats does C major have?",["None","One","Two"],0],["F major has which flat?",["E flat","A flat","B flat"],2]]);
+lesson(6,"steps","Steps and skips","intervals","A step is the next letter. A skip jumps over one letter.","Line to next space is a step. Line to next line is a skip.","play",seq("C4 D4 C4 E4 D4 F4 E4 G4 F4 D4 C4:2"));
+lesson(6,"chords","C, F and G chords","chords","A chord is several notes together. Press the three notes as one, or roll them bottom to top.","Keep fingers 1, 3 and 5 rounded. Set all three before you press.","play",seq("C4+E4+G4:2 C4+F4+A4:2 B3+D4+G4:2 C4+E4+G4:4"));
+lesson(6,"minor","Major and minor","chords","A minor chord sounds darker because its middle note is one key lower.","Play C E G, then move E down to the black key below it.","play",seq("C4+E4+G4:2 C4+D#4+G4:2 A3+C4+E4:2 C4+E4+G4:2"));
+lesson(7,"dyn","Loud, soft and pedal","expression","p means soft and f means loud. The right pedal lets notes ring. Lift it when the chord changes.","Arm weight makes loud. A gentle, slower key press makes soft.","check",["I played a scale softly, then loudly","I played a smooth line, then a bouncy one","If I have a pedal, I lifted it between chords"]);
+lesson(7,"ear","Ear training","ear","Listen, then choose what you heard.","Higher notes sound thinner and brighter. Sing both notes before choosing.","ear",null);
+lesson(7,"improv","Make your own tune","creativity","Play any white keys over the backing chords. End on C.","Start with three notes only. Repeat them with a new rhythm.","improv",null);
+
+const SONGS=[
+["Hot Cross Buns",1,"E4 D4 C4:2 E4 D4 C4:2 C4:.5 C4:.5 C4:.5 C4:.5 D4:.5 D4:.5 D4:.5 D4:.5 E4 D4 C4:2"],
+["Mary Had a Little Lamb",1,"E4 D4 C4 D4 E4 E4 E4:2 D4 D4 D4:2 E4 G4 G4:2 E4 D4 C4 D4 E4 E4 E4 E4 D4 D4 E4 D4 C4:4"],
+["Ode to Joy",2,"E4 E4 F4 G4 G4 F4 E4 D4 C4 C4 D4 E4 E4:1.5 D4:.5 D4:2 E4 E4 F4 G4 G4 F4 E4 D4 C4 C4 D4 E4 D4:1.5 C4:.5 C4:2"],
+["Twinkle, Twinkle",2,"C4 C4 G4 G4 A4 A4 G4:2 F4 F4 E4 E4 D4 D4 C4:2"],
+["Frère Jacques",2,"C4 D4 E4 C4 C4 D4 E4 C4 E4 F4 G4:2 E4 F4 G4:2 G4:.5 A4:.5 G4:.5 F4:.5 E4 C4 G4:.5 A4:.5 G4:.5 F4:.5 E4 C4 C4 G3 C4:2 C4 G3 C4:2"],
+["Jingle Bells (chorus)",2,"E4 E4 E4:2 E4 E4 E4:2 E4 G4 C4:1.5 D4:.5 E4:4 F4 F4 F4:1.5 F4:.5 F4 E4 E4 E4:.5 E4:.5 E4 D4 D4 E4 D4:2 G4:2"],
+["Ode to Joy, two hands",3,"C3+E4 E4 F4 G4 G3+G4 F4 E4 D4 C3+C4 C4 D4 E4 G3+E4:1.5 D4:.5 G3+D4:2"],
+["Minuet in G (Petzold, opening)",3,"D5 G4 A4 B4 C5 D5 G4 G4 E5 C5 D5 E5 F#5 G5 G4 G4"]];
+
+/* ---------- intermediate curriculum ---------- */
+/* spelled note n letter-steps above a root such as "F#4", semi semitones higher */
+function up(root,steps,semi){const li=LET.indexOf(root[0])+steps,L2=LET[((li%7)+7)%7],oct=+root.slice(-1)+Math.floor(li/7),diff=midiOf(root)+semi-(12*(oct+1)+M[L2]);return L2+(diff>0?"#".repeat(diff):"b".repeat(-diff))+oct}
+const FORM={major:[0,2,4,5,7,9,11],natural:[0,2,3,5,7,8,10],harmonic:[0,2,3,5,7,8,11],melodic:[0,2,3,5,7,9,11]};
+const deg=(root,form,i)=>up(root,i,FORM[form][((i%7)+7)%7]+12*Math.floor(i/7));
+const updown=a=>a.concat(a.slice(0,-1).reverse());
+const scale=(root,form)=>updown([0,1,2,3,4,5,6,7].map(i=>deg(root,form,i)));
+const fing=s=>s?updown(s.split("")).join(""):"";
+const line=(a,d=.5)=>seq(a.map((n,i)=>n+":"+(i===a.length-1?2:d)).join(" "));
+const pretty=r=>r.slice(0,-1).replace("#","♯").replace("b","♭");
+const unit=n=>U.push(n)-1;
+
+let u=unit("All major keys");
+[["C4","12312345","54321321"],["G4","12312345","54321321"],["D4","12312345","54321321"],["A4","12312345","54321321"],["E4","12312345","54321321"],["B4","12312345","43214321"],["F#4","23412312","43213214"],["Db4","23123412","32143213"],["Ab4","34123123","32143213"],["Eb4","31234123","32143213"],["Bb4","41231234","32143213"],["F4","12341234","54321321"]].forEach(([r,rh,lh])=>{
+ [["r","right",r,rh],["l","left",r.slice(0,-1)+"3",lh]].forEach(([h,hand,root,f])=>lesson(u,"maj-"+r+h,pretty(r)+" major, "+hand+" hand","scales","Play up one octave and back with the "+hand+" hand. Watch the sharps and flats beside each note.","Learn the finger numbers first, then add speed.","play",line(scale(root,"major")),{f:fing(f)}))});
+
+u=unit("Minor keys");
+["A4","E4","B4","F#4","C#4","G#4","Eb4","Bb4","F4","C4","G4","D4"].forEach(r=>{const std=["A4","E4","D4","G4","C4","B4"].includes(r);
+ [["r","right",r,"12312345"],["l","left",r.slice(0,-1)+"3",r==="B4"?"43214321":"54321321"]].forEach(([h,hand,root,f])=>lesson(u,"min-"+r+h,pretty(r)+" harmonic minor, "+hand+" hand","scales","The seventh note is raised, which gives the minor scale its pull back home."+(std?"":" Finger numbers are not shown for this key. Put thumbs on white keys."),"Say each note name as you play.","play",line(scale(root,"harmonic")),{f:std?fing(f):""}))});
+[["A4","natural"],["A4","melodic"],["D4","melodic"],["E4","melodic"]].forEach(([r,form])=>lesson(u,"min-"+form+r,pretty(r)+" "+form+" minor","scales",form==="natural"?"Natural minor uses only the notes of its key signature.":"Melodic minor raises notes six and seven going up, and lowers them coming down.","Compare it with the harmonic minor.","play",line(form==="natural"?scale(r,form):[0,1,2,3,4,5,6,7].map(i=>deg(r,form,i)).concat([6,5,4,3,2,1,0].map(i=>deg(r,"natural",i)))),{f:fing("12312345")}));
+lesson(u,"chromatic","Chromatic scale","scales","Every key in order, black and white.","Use finger 3 on black keys and thumb on white keys.","play",line(updown(["C4","C#4","D4","D#4","E4","F4","F#4","G4","G#4","A4","A#4","B4","C5"])));
+
+u=unit("Harder rhythm");
+const rhythm=(id,title,text,data,meter)=>lesson(u,id,title,"rhythm",text,"Count slowly and out loud. Clap it before you tap.","tap",data,{meter});
+rhythm("rests","Rests","A rest is a silent beat. Count it and do not tap.",[1,-1,1,1,1,1,-2,.5,.5,-1,2]);
+rhythm("sixteenth","Sixteenth notes","Four sixteenths fill one beat. Count 1 e and a.",[1,.25,.25,.25,.25,1,1,.5,.25,.25,.25,.25,.5,2]);
+rhythm("dot8","Dotted eighth","A long-short gallop: three sixteenths plus one.",[.75,.25,.75,.25,1,1,.75,.25,1,2]);
+rhythm("synco","Syncopation","Some notes start between the beats.",[.5,1,.5,1,1,.5,1,1,1,.5,2]);
+rhythm("triplet","Triplets","Three even notes share one beat. Count 1 trip let.",[1,1/3,1/3,1/3,1,1,1/3,1/3,1/3,1/3,1/3,1/3,2]);
+rhythm("ties","Ties","Tied notes are held as one. Tap once for the combined length.",[1,1.5,.5,1,3,1,2.5,.5,1]);
+rhythm("six8","6/8 time","Count six eighths, grouped in two sets of three. Here one beat in the app is one quarter note.",[.5,.5,.5,1.5,1,.5,1,.5,.5,.5,.5,1.5],3);
+
+u=unit("Chords and harmony");
+const play2=(id,title,skill,text,str,extra)=>lesson(u,id,title,skill,text,"Learn each chord shape alone, then join two at a time.","play",seq(str),extra);
+[["C","C4"],["F","F4"],["G","G3"],["A minor","A3"],["D minor","D4"]].forEach(([n,r])=>{const min=n.includes("minor"),t=[r,up(r,2,min?3:4),up(r,4,7)],o=up(r,7,12);
+ play2("inv-"+r,n+" chord inversions","chords","The same three notes with a different one on the bottom.",[t,[t[1],t[2],o],[t[2],o,up(t[1],7,12)],[t[1],t[2],o],t].map(c=>c.join("+")+":2").join(" "))});
+[["C",["C3+E4+G4+C5","F3+F4+A4+C5","G3+D4+G4+B4","C3+E4+G4+C5"]],["G",["G3+B4+D5","C3+C5+E5","D3+A4+D5+F#5","G3+B4+D5"]],["F",["F3+A4+C5","Bb3+Bb4+D5","C3+G4+C5+E5","F3+A4+C5"]],["D",["D3+F#4+A4","G3+G4+B4","A3+E4+A4+C#5","D3+F#4+A4"]]].forEach(([k,c])=>play2("prog-"+k,"I IV V I in "+k,"chords","The most common chord pattern. The left hand plays the root.",c.map(x=>x+":2").join(" ")));
+play2("sevenths","Seventh chords","chords","Add a fourth note a third above the chord.","C4+E4+G4+B4:2 D4+F4+A4+C5:2 G3+B3+D4+F4:2 C4+E4+G4+B4:2 C4+E4+G4+Bb4:2 F4+A4+C5:2");
+play2("iiVI","ii V I","chords","The core pattern of jazz.","D3+F4+A4+C5:2 G3+F4+B4+D5:2 C3+E4+G4+B4:4");
+play2("alberti","Alberti bass","hands","The left hand breaks a chord into low, high, middle, high.","C3+E5:.5 G3:.5 E3:.5 G3:.5 C3+G5:.5 G3:.5 E3:.5 G3:.5 D3+F5:.5 G3:.5 F3:.5 G3:.5 C3+E5:.5 G3:.5 E3:.5 G3:.5");
+[["C4","major"],["G3","major"],["F3","major"],["A3","natural"],["D3","natural"]].forEach(([r,form])=>{const a=[0,2,4,7,9,11,14].map(i=>deg(r,form,i));
+ lesson(u,"arp-"+r,pretty(r)+(form==="major"?" major":" minor")+" arpeggio","arpeggios","A chord played one note at a time across two octaves.","Move the thumb under smoothly. Practice that one move alone.","play",line(updown(a)))});
+
+u=unit("Touch and pedal");
+lesson(u,"touch-dyn","Soft and loud","expression","Play any four notes softly, then four notes loudly. A MIDI keyboard lets the app measure it.","Use arm weight for loud. Press slowly for soft.","touch","dyn");
+lesson(u,"touch-pedal","Sustain pedal","expression","Press and lift the right pedal four times. A MIDI pedal lets the app count it.","Keep your heel on the floor.","touch","pedal");
+lesson(u,"touch-art","Smooth and short","expression","Legato joins notes. Staccato makes them short and bouncy.","Legato: lift one finger only as the next goes down.","check",["I played a scale legato","I played it staccato","I made a phrase grow louder, then softer"]);
+
+/* appended so earlier song progress keeps its place */
+const bach=[["C4","E4","G4","C5","E5"],["C4","D4","A4","D5","F5"],["B3","D4","G4","D5","F5"],["C4","E4","G4","C5","E5"],["C4","E4","A4","E5","A5"],["C4","D4","F#4","A4","D5"],["B3","D4","G4","D5","G5"],["B3","C4","E4","G4","C5"]]
+ .map(c=>{const h=[0,1,2,3,4,2,3,4].map(i=>c[i]+":.25").join(" ");return h+" "+h}).join(" ")+" C3+C4+E4+G4+C5:4";
+const odeA="E4 E4 F4 G4 G4 F4 E4 D4 C4 C4 D4 E4";
+const men="D5 G4:.5 A4:.5 B4:.5 C5:.5 D5 G4 G4 E5 C5:.5 D5:.5 E5:.5 F#5:.5 G5 G4 G4 C5 D5:.5 C5:.5 B4:.5 A4:.5 B4 C5:.5 B4:.5 A4:.5 G4:.5";
+SONGS.push(
+["When the Saints",2,"C4 E4 F4 G4:4 R C4 E4 F4 G4:4 R C4 E4 F4 G4:2 E4:2 C4:2 E4:2 D4:4",{pickup:3}],
+["Happy Birthday",3,"G4:.75 G4:.25 A4 G4 C5 B4:2 G4:.75 G4:.25 A4 G4 D5 C5:2 G4:.75 G4:.25 G5 E5 C5 B4 A4 F5:.75 F5:.25 E5 C5 D5 C5:2",{meter:3,pickup:1}],
+["Ode to Joy, complete",3,odeA+" E4:1.5 D4:.5 D4:2 "+odeA+" D4:1.5 C4:.5 C4:2 D4 D4 E4 C4 D4 E4:.5 F4:.5 E4 C4 D4 E4:.5 F4:.5 E4 D4 C4 D4 G3:2 "+odeA+" D4:1.5 C4:.5 C4:2"],
+["Twinkle with Alberti bass",4,[["C3","G3","E3","C5 C5 G5 G5"],["F3","C4","A3","A5 A5"],["C3","G3","E3","G5:2"],["F3","C4","A3","F5 F5"],["C3","G3","E3","E5 E5"],["G3","D4","B3","D5 D5"],["C3","G3","E3","C5:2"]].map(([lo,hi,mid,mel])=>{const n=mel.split(" "),len=mel.includes(":2")?2:n.length,pat=[lo,hi,mid,hi],out=[];for(let i=0;i<len*2;i++){const top=i%2===0&&n[i/2]?"+"+n[i/2].replace(":2",""):"";out.push(pat[i%4]+top+":.5")}return out.join(" ")}).join(" ")],
+["Canon in D (Pachelbel, theme)",4,"D3+F#5:2 A3+E5:2 B3+D5:2 F#3+C#5:2 G3+B4:2 D3+A4:2 G3+B4:2 A3+C#5:2 D3+D5:2 A3+C#5:2 B3+B4:2 F#3+A4:2 G3+G4:2 D3+F#4:2 G3+G4:2 A3+E4:2 D3+F#4+D5:4"],
+["Minuet in G (first section)",5,men+" F#4 G4:.5 A4:.5 B4:.5 G4:.5 A4:3 "+men+" A4 B4:.5 A4:.5 G4:.5 F#4:.5 G4:3",{meter:3}],
+["Für Elise (opening, right hand)",5,"E5:.25 D#5:.25 E5:.25 D#5:.25 E5:.25 B4:.25 D5:.25 C5:.25 A4:.5 C4:.25 E4:.25 A4:.25 B4:.5 E4:.25 G#4:.25 B4:.25 C5:.5 E4:.25 E5:.25 D#5:.25 E5:.25 D#5:.25 E5:.25 B4:.25 D5:.25 C5:.25 A4:1.5",{meter:1.5,pickup:.5}],
+["Prelude in C (Bach, first 8 bars)",5,bach]);
+
+function touchLesson(l){$("kbwrap").hidden=false;labels(false);
+ if(!midiOn){$("body").innerHTML=`<p class="mute">No MIDI keyboard connected, so the app cannot measure this. Check it yourself.</p><p><label><input type="checkbox" id="c0"> I did it and could hear the difference</label></p><div class="row"><button id="ok" class="primary">Done</button></div>`+tail;$("ok").onclick=()=>done(l,$("c0").checked?1:0,$("c0").checked?"Checked.":"Tick the box after you try it.");return}
+ $("body").innerHTML=`<p id="n" style="font-size:1.4em"></p>`+tail;
+ if(l.data==="pedal"){let n=0;$("n").textContent="Pedal presses: 0 of 4";onPedal=()=>{if(++n>4)return;$("n").textContent=`Pedal presses: ${n} of 4`;if(n===4)done(l,1,"Pedal works.")};return}
+ const v=[];$("n").textContent="Softly: 0 of 4";onNote=(m,t,src)=>{if(src!=="midi"||v.length>=8)return;v.push(lastVel);
+  $("n").textContent=v.length<4?`Softly: ${v.length} of 4`:v.length<8?`Now loudly: ${v.length-4} of 4`:"";
+  if(v.length===8){const a=v.slice(0,4).reduce((x,y)=>x+y)/4,b=v.slice(4).reduce((x,y)=>x+y)/4;done(l,b>a*1.35?1:.5,b>a*1.35?"Clear difference between soft and loud.":"Too similar. Play the first four softer and the last four stronger.")}}}
+
+/* ---------- adaptive engine ---------- */
+const sk=k=>S.skills[k]||(S.skills[k]={score:0,tries:0,fails:0});
+const today=()=>new Date().toLocaleDateString("en-CA");
+function record(l,acc,extra){const s=sk(l.skill),pass=acc>=.8;s.tries++;s.score=Math.round(s.score*.6+acc*40);s.fails=pass?0:s.fails+1;
+ if(l.id.startsWith("gen")){if(acc>=.9)s.lv=Math.min(8,(s.lv||1)+1);else if(s.fails>=2)s.lv=Math.max(1,(s.lv||1)-1)}
+ const r=S.lessons[l.id]||{best:0,reps:0,due:0};r.best=Math.max(r.best,Math.round(acc*100));
+ if(!l.id.startsWith("gen")){if(pass){r.reps++;r.due=Date.now()+[1,3,7,14,30,60][Math.min(r.reps-1,5)]*864e5}else{r.reps=0;r.due=0}S.lessons[l.id]=r}
+ if(!S.days.includes(today()))S.days.push(today());save()}
+const passed=l=>(S.lessons[l.id]||{}).reps>0;
+const review=()=>L.filter(l=>passed(l)&&S.lessons[l.id].due<Date.now());
+const nextLesson=()=>L.find(l=>!passed(l)&&l.unit>=(S.p?S.p.unit:0));
+const level=skill=>Math.min(8,sk(skill).lv||1);
+const rnd=a=>a[Math.floor(Math.random()*a.length)];
+function generate(){S.gen++;const open=["treble","bass","rhythm","intervals","chords","hands","scales","arpeggios","ear"].filter(k=>L.some(l=>l.skill===k&&passed(l)));
+ const pool=(open.length?open:["treble"]).slice().sort((a,b)=>level(a)-level(b)||sk(a).score-sk(b).score);const k=Math.random()<.6?pool[0]:rnd(pool),lv=level(k);
+ const base={id:"gen-"+S.gen,skill:k,title:"New practice: "+k+", level "+lv,text:"Made for a skill that needs work. Play it slowly the first time.",alt:"Name each note out loud before you play it.",type:"play"};
+ if(k==="ear")return {...base,type:"ear",text:"Listen, then choose what you heard."};
+ const len=Math.min(24,6+lv*2);
+ if(k==="rhythm"){const cells=[[[1],[2]],[[1],[2],[.5,.5]],[[1],[.5,.5],[2],[1.5,.5]],[[1],[.5,.5],[1.5,.5],[-1]],[[1],[.25,.25,.25,.25],[.5,.5],[-1]],[[.5,.25,.25],[.75,.25],[.5,1,.5],[1]],[[1/3,1/3,1/3],[.75,.25],[.5,1,.5],[1]],[[1/3,1/3,1/3],[.25,.25,.5],[.5,1,.5],[-.5,.5]]][lv-1],out=[1];while(out.length<len)out.push(...rnd(cells));return {...base,type:"tap",data:out,text:"Tap at the start of each note. Stay silent on rests."}}
+ /* keys get harder with level */
+ const keys=["C","C","C","G","F","D","Bb","A","Eb","E","Ab"].slice(0,lv<4?1:lv+3),key=lv<4?"C":rnd(keys.slice(1)),form=lv>=6&&Math.random()<.4?"harmonic":"major";
+ const bass=k==="bass",root=(form==="harmonic"?up(key+"4",5,9).slice(0,-1):key)+(bass?"3":"4"),top=[4,5,7,8,9,9,11,11][lv-1];
+ base.text+=lv>=4?" Key: "+pretty(root)+(form==="major"?" major.":" minor."):"";
+ const note=i=>{let r=deg(root,form,i);while(midiOf(r)>84)r=up(r,-7,-12);while(midiOf(r)<48)r=up(r,7,12);return r};
+ const toEv=(sps,d)=>({sp:sps,n:sps.map(midiOf),d});
+ if(k==="scales"){const a=updown([0,1,2,3,4,5,6,7].map(note));return {...base,data:a.map((x,i)=>toEv([x],i===a.length-1?2:(lv>5?.25:.5)))}}
+ if(k==="arpeggios"){const s=rnd([0,3,4]),a=updown([0,2,4,7,9,11,14].map(i=>note(i+s)));return {...base,data:a.map((x,i)=>toEv([x],i===a.length-1?2:.5))}}
+ let i=0,data=[];
+ for(let n=0;n<len;n++){i=Math.max(0,Math.min(top,i+rnd(lv<2?[-1,1]:lv<6?[-2,-1,1,2]:[-4,-2,-1,1,2,4])));let notes=[note(i)],d=n===len-1?2:lv<3?1:rnd(lv<6?[.5,1,1,2]:[.25,.5,.5,1]);
+  if(k==="chords"){const c=rnd([0,3,4,5,1].slice(0,Math.min(5,2+lv)));notes=[c,c+2,c+4].concat(lv>=7?[c+6]:[]).map(note);const inv=lv>=4?rnd([0,1,2]):0;for(let v=0;v<inv;v++){const low=notes.shift();notes.push(midiOf(low)+12<=84?up(low,7,12):low)}d=2}
+  if(k==="hands"&&n%2===0){let b=deg(root.slice(0,-1)+"3",form,rnd([0,3,4]));while(midiOf(b)>59)b=up(b,-7,-12);while(midiOf(b)<48)b=up(b,7,12);const hi=midiOf(notes[0])<60?up(notes[0],7,12):notes[0];notes=[b,hi]}
+  data.push(toEv(notes,d))}
+ return {...base,data}}
+
+/* ---------- lesson screens ---------- */
+let run=0,cleanup=[];
+function leave(){run++;onNote=null;onPedal=null;hint([]);cleanup.forEach(clearTimeout);cleanup=[];$("kbwrap").hidden=true;if($("fall"))$("fall").remove();try{speechSynthesis.cancel()}catch(e){}}
+const later=(f,ms)=>cleanup.push(setTimeout(f,ms));
+function open(l){leave();const fails=sk(l.skill).fails;
+ main.innerHTML=`<h2>${esc(l.title)}</h2><p>${esc(fails>=2?l.alt:l.text)}</p><div class="row"><button id="why">Explain it another way</button></div><p id="alt" hidden>${esc(l.alt)}</p><div id="body"></div>`;
+ $("why").onclick=()=>$("alt").hidden=!$("alt").hidden;
+ ({play:playLesson,tap:tapLesson,quiz:quizLesson,check:checkLesson,ear:earLesson,improv:improvLesson,touch:touchLesson})[l.type](l)}
+function done(l,acc,msg,stay){record(l,acc);const ok=acc>=.8,fb=$("fb");fb.className=ok?"good":"bad";fb.textContent=msg;
+ const nav=$("after");nav.innerHTML="";const b=(t,f,p)=>{const x=document.createElement("button");x.textContent=t;x.onclick=f;if(p)x.className="primary";nav.appendChild(x)};
+ if(!stay)b("Try again",()=>open(l),!ok);
+ const n=nextLesson();if(ok&&n)b("Next lesson",()=>open(n),true);b("Make me another",()=>open(generate()));b("All lessons",home)}
+const tail=`<p id="fb" role="status" aria-live="polite"></p><div class="row" id="after"></div>`;
+
+function playLesson(l){const my=run;$("kbwrap").hidden=false;
+ const data=l.data.map((e,i)=>({...e,f:l.f?l.f[i]:""}));const easyNames=(S.skills[l.skill]||{}).score<55||!S.skills[l.skill];
+ $("body").innerHTML=`<div id="staff"></div><div class="row">
+ <button id="demo">Show me</button><button id="go" class="primary">Start over</button>
+ <label>Mode <select id="mode"><option value="wait">Wait for me</option><option value="tempo">Keep the beat</option></select></label>
+ <label>Hand <select id="hand"><option value="both">Both</option><option value="r">Right only</option><option value="l">Left only</option></select></label>
+ <label>Speed <input id="bpm" type="range" min="40" max="140" value="${S.p&&S.p.age<8?60:sk(l.skill).fails?60:76}"> <output id="bpmv"></output></label>
+ <button id="hNames" aria-pressed="${easyNames}">Note names</button><button id="hKeys" aria-pressed="${easyNames}">Light the keys</button><button id="loop" hidden>Loop the hard part</button></div>`+tail;
+ let ev=data,i=0,got=new Set(),wrong=0,errs=[],times=[],t0=0,part=null,over=false;
+ const on=id=>$(id).getAttribute("aria-pressed")==="true";
+ const spb=()=>60000/+$("bpm").value;
+ const draw=()=>{$("staff").innerHTML=staff(ev,i,{names:on("hNames"),fingers:true,meter:l.meter,pickup:l.pickup});hint(on("hKeys")&&ev[i]?ev[i].n:[]);labels(on("hNames"));
+  const lit=$("staff").querySelector('ellipse[stroke="#3346c9"]');if(lit)$("staff").scrollLeft=Math.max(0,+lit.getAttribute("cx")-200)};
+ function reset(){cleanup.forEach(clearTimeout);cleanup=[];const h=$("hand").value;
+  ev=[];(part?data.slice(part[0],part[1]):data).forEach(e=>{const keep=e.n.map((m,j)=>h==="both"||(h==="r"?m>=60:m<60)?j:-1).filter(j=>j>=0);
+    if(keep.length)ev.push({...e,n:keep.map(j=>e.n[j]),sp:e.sp&&keep.map(j=>e.sp[j]),hold:e.d});else if(ev.length)ev[ev.length-1].hold+=e.d});
+  i=0;got=new Set();wrong=0;errs=[];times=[];over=false;$("after").innerHTML="";$("fb").className="";
+  if(!ev.length){$("fb").textContent="That hand does not play in this piece. Choose Both.";$("staff").innerHTML="";return}
+  if($("mode").value==="tempo"){const s=spb()/1000;for(let k=0;k<4;k++)click(k*s,k===0);let b=4;const starts=ev.map(e=>{const at=b;b+=e.hold;return at});
+    for(let k=4;k<b;k++)click(k*s,k%4===0);t0=performance.now()+4*spb();
+    starts.forEach(at=>times.push(performance.now()+at*spb()));
+    later(()=>{if(my===run&&!over)finish()},b*spb()+900);$("fb").textContent="Four clicks, then play."}
+  else $("fb").textContent="Play the blue note. Take your time.";
+  draw()}
+ onNote=(m,t,src)=>{if(over||!ev[i])return;const tempo=$("mode").value==="tempo";
+  if(tempo){while(i<ev.length-1&&t>(times[i]+times[i+1])/2){errs.push({at:i,why:"missed"});i++;got=new Set()}}
+  const e=ev[i];
+  if(src==="mic"&&!e.n.includes(m)&&e.n.some(n=>[12,19,24,28].includes(m-n)))return; /* overtone */
+  if(e.n.includes(m)){got.add(m);if(src==="mic")e.n.forEach(n=>{if((n-m)%12===0&&n>m)got.add(n)});
+   if(e.n.every(n=>got.has(n))){ if(tempo&&Math.abs(t-times[i])>spb()*.35)errs.push({at:i,why:t<times[i]?"early":"late"});i++;got=new Set();
+     $("fb").className="good";$("fb").textContent="Yes, "+e.n.map(name).join(" ")+".";draw();if(i>=ev.length)finish()}
+   else{$("fb").className="";$("fb").textContent="Heard "+[...got].map(name).join(" ")+". Still need "+e.n.filter(n=>!got.has(n)).map(name).join(" ")+"."}}
+  else{wrong++;errs.push({at:i,why:"note",m});S.slips[name(e.n[0])]=(S.slips[name(e.n[0])]||0)+1;
+   const d=e.n[0]-m;$("fb").className="bad";$("fb").textContent=`Note ${i+1}: you played ${name(m)}, it is ${e.n.map(name).join(" ")}. ${Math.abs(d)%12===0?"Right letter, wrong octave. Go "+(d>0?"higher.":"lower."):"Move "+(d>0?"right.":"left.")}`;
+   if(wrong>=3){$("hKeys").setAttribute("aria-pressed","true");draw()}}};
+ function finish(){over=true;hint([]);const tempo=$("mode").value==="tempo";if(tempo)while(i<ev.length){errs.push({at:i,why:"missed"});i++}
+  const bad=new Set(errs.map(x=>x.at)),acc=Math.max(0,1-bad.size/ev.length);
+  let msg=`${ev.length-bad.size} of ${ev.length} notes clean.`;
+  if(bad.size){const worst=[...bad][0],mt=l.meter||4,off=mt-(l.pickup||mt),bar=Math.floor((off+ev.slice(0,worst).reduce((a,e)=>a+e.hold,0))/mt+.001);let b=off;const idx=ev.map((e,k)=>{const q=Math.floor(b/mt+.001);b+=e.hold;return q===bar?k:-1}).filter(k=>k>=0);
+   const kinds=errs.map(x=>x.why);const fix=kinds.includes("note")?"Loop that measure and say each letter.":kinds.includes("missed")?"Lower the speed.":"Count 1 2 3 4 out loud with the clicks.";
+   msg+=` Trouble in measure ${bar+1}. ${fix}`;
+   const lp=$("loop");lp.hidden=false;lp.textContent="Loop measure "+(bar+1);const base=part?part[0]:0;const seg=[base+idx[0],base+idx[idx.length-1]+1];
+   if($("hand").value==="both")lp.onclick=()=>{part=seg;reset();lp.textContent="Play the whole piece";lp.onclick=()=>{part=null;lp.hidden=true;reset()}};else lp.hidden=true;
+   $("bpm").value=Math.max(40,+$("bpm").value-8);$("bpmv").textContent=$("bpm").value}
+  else if(tempo)$("bpm").value=Math.min(140,+$("bpm").value+6);
+  if(part||$("hand").value!=="both"){$("fb").className="good";$("fb").textContent=msg+" That was a practice pass. Now play the whole piece with both hands."}
+  else done(l,acc,msg)}
+ $("demo").onclick=()=>{cleanup.forEach(clearTimeout);cleanup=[];over=true;let t=0;ev.forEach((e,k)=>{later(()=>{e.n.forEach(m=>{tone(m,e.d*spb()/1000*.9);flash(m)});$("staff").innerHTML=staff(ev,k,{names:on("hNames"),fingers:true,meter:l.meter,pickup:l.pickup})},t);t+=e.hold*spb()});quietUntil=performance.now()+t+600;later(reset,t+400)};
+ $("go").onclick=reset;$("mode").onchange=$("hand").onchange=()=>{part=null;reset()};
+ $("bpm").oninput=()=>$("bpmv").textContent=$("bpm").value;$("bpm").oninput();
+ ["hNames","hKeys"].forEach(id=>$(id).onclick=()=>{$(id).setAttribute("aria-pressed",!on(id));draw()});
+ reset()}
+
+function tapLesson(l){const my=run,d=l.data,bpm=sk(l.skill).fails>=2?60:72,spb=60000/bpm;
+ $("body").innerHTML=`<div id="staff">${staff(d.map(v=>({n:v<0?[]:[71],rest:v<0,d:Math.abs(v)})),-1,{meter:l.meter})}</div><p>Counts: <strong>${d.map(v=>(v<0?"rest ":"")+({.25:"¼",.5:"½",.75:"¾",1.5:"1½",2.5:"2½"}[Math.abs(v)]||(Math.abs(v)<.4?"⅓":Math.abs(v)))).join(" + ")}</strong> beats</p><div class="row"><button id="demo">Hear it</button><button id="go">Start (4 clicks)</button><button id="tap" class="primary" style="padding:28px 56px">Tap</button></div><p class="mute">You can also tap with the space bar.</p>`+tail;
+ let taps=[],t0=0,live=false;const starts=[];let b=0;d.forEach(v=>{if(v>0)starts.push(b);b+=Math.abs(v)});
+ const win=Math.min(.22,Math.min(...d.map(Math.abs))*.45);
+ const clear=()=>{cleanup.forEach(clearTimeout);cleanup=[];live=false};
+ $("demo").onclick=()=>{clear();starts.forEach(s=>tone(72,.12,s*spb/1000))};
+ $("go").onclick=()=>{clear();taps=[];live=true;$("after").innerHTML="";$("fb").textContent="Count: 1, 2, 3, 4, then tap.";
+  for(let k=0;k<4+Math.ceil(b);k++)click(k*spb/1000,k%4===0);t0=performance.now()+4*spb;
+  later(()=>{if(my!==run)return;live=false;const used=new Set();let hit=0,first=-1;
+   starts.forEach((s,k)=>{const j=taps.findIndex((t,j)=>!used.has(j)&&Math.abs(t-t0-s*spb)<spb*win);if(j>=0){used.add(j);hit++}else if(first<0)first=k});
+   const extra=taps.length-used.size,acc=Math.max(0,(hit-extra*.5)/starts.length);
+   done(l,acc,`${hit} of ${starts.length} on the beat, ${extra} extra or off-beat.`+(first>=0?` Note ${first+1} falls on beat ${(starts[first]%4)+1}. Count it out loud.`:""))},(4+b)*spb+200)};
+ const tap=()=>{tone(76,.08);if(live)taps.push(performance.now())};
+ $("tap").onpointerdown=e=>{e.preventDefault();tap()};
+ $("tap").onkeydown=e=>{if(e.key==="Enter"&&!e.repeat)tap()};
+ const sp=e=>{if(my!==run)return removeEventListener("keydown",sp);if(e.code==="Space"&&!e.repeat){e.preventDefault();tap()}};addEventListener("keydown",sp)}
+
+function choices(q,opts,cb){$("body").querySelector("#q").textContent=q;const c=$("opts");c.innerHTML="";opts.forEach((o,i)=>{const b=document.createElement("button");b.textContent=o;b.onclick=()=>cb(i);c.appendChild(b)})}
+function quizLesson(l){$("body").innerHTML=`<p><strong id="q"></strong></p><div class="row" id="opts"></div>`+tail;let i=0,score=0,first=true;
+ const ask=()=>{const [q,o,a]=l.data[i];first=true;choices(q,o,c=>{if(c===a){if(first)score++;i++;$("fb").textContent="Correct.";$("fb").className="good";if(i<l.data.length)ask();else{$("opts").innerHTML="";done(l,score/l.data.length,`${score} of ${l.data.length} right on the first try.`)}}else{first=false;$("fb").className="bad";$("fb").textContent="Not that one. "+l.alt}})};ask()}
+function checkLesson(l){$("body").innerHTML=l.data.map((t,i)=>`<p><label><input type="checkbox" id="c${i}"> ${esc(t)}</label></p>`).join("")+`<p class="mute">The app cannot see your hands. Check these yourself or with a grown-up.</p><div class="row"><button id="ok" class="primary">Done</button></div>`+tail;
+ $("ok").onclick=()=>{const n=l.data.filter((_,i)=>$("c"+i).checked).length;done(l,n/l.data.length,`${n} of ${l.data.length} checked.`)}}
+function earLesson(l){$("body").innerHTML=`<p><strong id="q"></strong></p><div class="row"><button id="again">Play it again</button></div><div class="row" id="opts"></div>`+tail;
+ let n=0,score=0;const lv=level("ear"),total=6;
+ const ask=()=>{const kind=rnd(["dir","dir","mood","gap"].slice(0,lv+1));let notes,q,o,a,chord=false;const r=60+Math.floor(Math.random()*7);
+  if(kind==="mood"){a=rnd([0,1]);notes=[r,r+(a?3:4),r+7];chord=true;q="Is the chord major (bright) or minor (dark)?";o=["Major","Minor"]}
+  else if(kind==="gap"){a=rnd([0,1,2]);notes=[r,r+[2,4,7][a]];q="How far apart are the two notes?";o=["Step","Skip","Big leap"]}
+  else{a=rnd([0,1]);const g=rnd(lv>2?[1,2,3]:[5,7,12]);notes=[r,a?r-g:r+g];q="Did the second note go up or down?";o=["Up","Down"]}
+  const say=()=>notes.forEach((m,i)=>tone(m,chord?1:.6,chord?0:i*.7));$("again").onclick=say;say();
+  choices(q,o,c=>{const ok=c===a;if(ok)score++;n++;$("fb").className=ok?"good":"bad";$("fb").textContent=ok?"Correct.":"It was "+o[a]+".";
+   if(n<total)later(ask,900);else{$("opts").innerHTML="";done(l,score/total,`${score} of ${total} by ear.`)}})};
+ $("body").querySelector("#q").textContent="Turn your sound up.";const s=document.createElement("button");s.textContent="Start listening";s.className="primary";s.onclick=ask;$("opts").appendChild(s)}
+function improvLesson(l){$("kbwrap").hidden=false;labels(true);$("body").innerHTML=`<div class="row"><button id="back">Play backing chords</button><button id="end" class="primary">I'm finished</button></div><p class="mute">Notes played: <span id="n">0</span></p>`+tail;
+ let n=0,last=0;onNote=m=>{n++;last=m;$("n").textContent=n};
+ $("back").onclick=()=>{[[48,52,55],[53,57,60],[55,59,62],[48,52,55]].forEach((c,i)=>c.forEach(m=>tone(m,1.8,i*2,.08)));quietUntil=performance.now()+8300};
+ $("end").onclick=()=>done(l,n>=8?1:n/8,n<8?"Play at least 8 notes.":last%12===0?"You ended on C. It sounds finished.":`You ended on ${name(last)}. Try ending on C and hear the difference.`)}
+
+/* ---------- placement ---------- */
+function placement(){leave();$("kbwrap").hidden=false;labels(false);let step=0,score=0;
+ const tasks=[["Play any C.",m=>m%12===0],["Play D, then E, then F.",[62,64,65]],["Play the note you see.",[67],"G4"],["Play these notes.",[65,60],"F4 C4"],["Play these low notes.",[48,55],"C3 G3"],["Play the G major scale upward.",[67,69,71,72,74,76,78,79]],["Play D, F sharp and A, one at a time.",[62,66,69]]];
+ main.innerHTML=`<h2>Placement test</h2><p class="mute">Seven short tasks. Skipping is fine.</p><p><strong id="q"></strong></p><div id="staff"></div><div class="row"><button id="skip">I don't know yet</button></div><p id="fb" role="status"></p>`;
+ let pos=0,miss=false;
+ const show=()=>{if(step>=tasks.length){onNote=null;hint([]);S.p.unit=[0,0,0,1,3,4,5,6][score];save();
+   main.innerHTML=`<h2>Placed: ${esc(U[S.p.unit])}</h2><p>${score} of ${tasks.length} tasks clean. Every earlier lesson stays open.</p><div class="row"><button class="primary" id="s">Start learning</button></div>`;$("kbwrap").hidden=true;$("s").onclick=()=>open(nextLesson());return}
+  pos=0;miss=false;const t=tasks[step];$("q").textContent=`${step+1}. ${t[0]}`;$("staff").innerHTML=t[2]?staff(seq(t[2]),0):""};
+ const next=ok=>{if(ok)score++;step++;show()};
+ onNote=m=>{if(step>=tasks.length)return;const t=tasks[step][1];if(typeof t==="function"){if(t(m))next(!miss);else{miss=true;$("fb").textContent="Not yet. Try another key or skip."}}
+  else if(m===t[pos]){pos++;$("fb").textContent="";if(pos===t.length)next(!miss)}else{miss=true;pos=0;$("fb").textContent="Not quite. Start that task again or skip."}};
+ $("skip").onclick=()=>next(false);show()}
+
+/* ---------- pages ---------- */
+function welcome(){leave();main.innerHTML=`<h2>Set up your piano tutor</h2>
+ <div class="row"><label>First name <input id="nm" maxlength="24" autocomplete="off"></label><label>Age <input id="age" type="number" min="3" max="99"></label></div>
+ <div class="row"><button class="primary" id="test">Take the placement test</button><button id="begin">Start from the beginning</button></div><p id="fb" class="bad"></p>`;
+ const go=test=>{const n=$("nm").value.trim(),a=+$("age").value;if(!n||!a){$("fb").textContent="Enter a first name and age.";return}S.p={name:n,age:a,unit:0};document.body.classList.toggle("young",a<8);save();test?placement():home()};
+ $("test").onclick=()=>go(true);$("begin").onclick=()=>go(false)}
+function home(){if(!S.p)return welcome();leave();const n=nextLesson(),rv=review();
+ main.innerHTML=`<h2>Hi ${esc(S.p.name)}</h2><div class="row">${n?`<button class="primary" id="cont">Continue: ${esc(n.title)}</button>`:""}${rv.length?`<button id="rev">Review: ${esc(rv[0].title)} (${rv.length} due)</button>`:""}<button id="gen">New practice (unlimited)</button></div><div id="units"></div>`;
+ if(n)$("cont").onclick=()=>open(n);if(rv.length)$("rev").onclick=()=>open(rv[0]);$("gen").onclick=()=>open(generate());
+ U.forEach((u,i)=>{const h=document.createElement("h3");h.textContent=u;const g=document.createElement("div");g.className="grid";
+  L.filter(l=>l.unit===i).forEach(l=>{const b=document.createElement("button");b.className="tile";const r=S.lessons[l.id];b.innerHTML=`<strong>${esc(l.title)}</strong><span class="mute">${passed(l)?"Passed, best "+r.best+"%":r?"Keep going, best "+r.best+"%":"Not started"}</span>`;b.onclick=()=>open(l);g.appendChild(b)});
+  $("units").append(h,g)})}
+function songs(){if(!S.p)return welcome();leave();main.innerHTML=`<h2>Songs</h2><p class="mute">Traditional and classical tunes, simplified.</p><div class="grid" id="g"></div>`;
+ SONGS.forEach(([t,lv,s,o],i)=>{const b=document.createElement("button"),id="song"+i,r=S.lessons[id];b.className="tile";b.innerHTML=`<strong>${esc(t)}</strong><span class="mute">Level ${lv}${r?", best "+r.best+"%":""}</span>`;
+  b.onclick=()=>open({id,title:t,skill:"repertoire",type:"play",data:seq(s),...o,text:"Listen with Show me first. Then play it in Wait mode, and later keep the beat.",alt:"Learn four notes at a time, then join the groups."});$("g").appendChild(b)})}
+function progress(){if(!S.p)return welcome();leave();const sks=Object.entries(S.skills).sort((a,b)=>a[1].score-b[1].score),slips=Object.entries(S.slips).sort((a,b)=>b[1]-a[1]).slice(0,3);
+ main.innerHTML=`<h2>Progress for ${esc(S.p.name)}</h2><p><strong>${Math.round(S.secs/60)}</strong> minutes practiced on <strong>${S.days.length}</strong> days. <strong>${L.filter(passed).length}</strong> of ${L.length} lessons passed.</p>
+ <h3>Skills</h3>${sks.map(([k,v])=>`<p>${esc(k)} <span class="mute">${+v.score}%</span><span class="bar" style="display:block"><i style="width:${+v.score}%"></i></span></p>`).join("")||"<p>No lessons played yet.</p>"}
+ <h3>Focus next</h3><p>${sks.length?"Weakest skill: "+esc(sks[0][0])+".":"Start the first lesson."} ${slips.length?"Most missed notes: "+slips.map(s=>esc(s[0])).join(", ")+".":""}</p>`}
+function setup(){leave();$("kbwrap").hidden=false;labels(true);main.innerHTML=`<h2>Setup</h2>
+ <h3>Connect a piano</h3><div class="row"><button id="midi">Connect MIDI keyboard</button><button id="mic">Turn on microphone / remeasure noise</button></div><p id="fb" role="status"></p><p>Last note heard: <strong id="heard">none</strong></p>
+ <h3>Backup</h3><div class="row"><button id="exp">Save a backup file</button><label>Restore <input type="file" id="imp" accept=".json,application/json"></label></div>
+ <h3>Learner</h3><div class="row"><button id="pt">Retake placement test</button><button id="reset">Erase all progress</button></div>`;
+ onNote=(m,t,src)=>$("heard").textContent=full(m)+" from "+src;
+ $("midi").onclick=async()=>{const r=await startMidi();if($("fb"))$("fb").textContent=r};$("mic").onclick=async()=>{const r=await startMic();if($("fb"))$("fb").textContent=r};
+ $("exp").onclick=async()=>{const data=JSON.stringify(S),filename="piano-backup-"+today()+".json";
+  try{const dl=window.claude&&window.claude.use?await window.claude.use("downloads"):null;if(dl)await dl.save({filename,data});else{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([data],{type:"application/json"}));a.download=filename;a.click()}$("fb").textContent="Backup offered for download."}catch(e){$("fb").textContent="The backup was not saved."}};
+ $("imp").onchange=async e=>{try{const o=JSON.parse(await e.target.files[0].text());if(!valid(o))throw 0;S=o;save();home()}catch(x){$("fb").textContent="That is not a Piano Tutor backup file."}};
+ $("pt").onclick=()=>S.p?placement():welcome();
+ let armed=false;$("reset").onclick=()=>{if(!armed){armed=true;$("reset").textContent="Press again to erase";return}S=fresh();save();welcome()}}
+
+/* ---------- play-along video lesson ---------- */
+function say(text){try{speechSynthesis.cancel();speechSynthesis.speak(new SpeechSynthesisUtterance(text))}catch(e){}}
+function videoMenu(){if(!S.p)return welcome();leave();main.innerHTML=`<h2>Video lessons</h2><p class="mute">Watch, listen, then play along. Each lesson is animated live and scores what you play.</p><div class="grid" id="g"></div>`;
+ SONGS.forEach(([t,lv,s],i)=>{const b=document.createElement("button"),r=S.lessons["video"+i];b.className="tile";b.innerHTML=`<strong>${esc(t)}</strong><span class="mute">Level ${lv}${r?", best "+r.best+"%":""}</span>`;b.onclick=()=>videoLesson(i);$("g").appendChild(b)})}
+/* Build one timeline: intro, listen, play slowly, play at full speed. Times are seconds. */
+function script(i){const [title,lv,str]=SONGS[i],song=seq(str),parts=[],notes=[];let t=0;
+ const talk=(label,text,len)=>{parts.push({label,text,at:t});t+=len};
+ const section=(label,text,bpm,you)=>{parts.push({label,text,at:t,you,spb:60/bpm});const spb=60/bpm;t+=4*spb+1.5;
+  song.forEach(e=>{e.n.forEach(n=>notes.push({n,t,d:e.d*spb,you,part:parts.length-1,done:false,hit:false}));t+=e.d*spb});t+=1.5};
+ const first=song[0].n.map(name).join(" and ");
+ talk("Welcome",`Today we learn ${title}. Sit tall and curve your fingers. The first note is ${first}. It is lit on the keyboard.`,8);
+ section("Listen","Watch and listen. Each bar falls to the key you press. A longer bar means hold longer.",72,false);
+ section("Play slowly","Your turn, slowly. Press the key when the bar touches it.",56,true);
+ section("Play it","Great work getting here. Now try it a little faster.",80,true);
+ parts.push({label:"Finish",text:"That is the end of the lesson. Check your score.",at:t});
+ return {title,parts,notes,end:t+3,first:song[0].n}}
+function videoLesson(i){leave();const my=run,V=script(i),kbw=$("kbwrap");kbw.hidden=false;labels(true);
+ const cv=document.createElement("canvas");cv.id="fall";cv.setAttribute("aria-label","Falling notes for "+V.title);cv.style.cssText="display:block;width:100%;min-width:760px;height:260px;background:#0f1230;border-radius:12px 12px 0 0";kbw.insertBefore(cv,$("kb"));
+ main.innerHTML=`<h2>${esc(V.title)}</h2><p id="cap" style="min-height:3em" aria-live="polite">Press Play.</p>
+ <div class="row"><button id="pp" class="primary">Play</button><button id="voice" aria-pressed="true">Voice</button><button id="wait" aria-pressed="true">Wait for me</button>
+ <label>Speed <select id="spd"><option value="0.75">Slower</option><option value="1" selected>Normal</option><option value="1.25">Faster</option></select></label></div>
+ <input id="seek" type="range" min="0" max="${V.end.toFixed(1)}" step="0.1" value="0" style="width:100%" aria-label="Position in lesson"><div class="row" id="chap"></div><p id="fb" role="status"></p>`;
+ let now=0,playing=false,last=0,part=-1,beat=null,scored=false;
+ const on=id=>$(id).getAttribute("aria-pressed")==="true";
+ const setPlaying=p=>{playing=p;$("pp").textContent=p?"Pause":"Play";if(!p)try{speechSynthesis.cancel()}catch(e){}};
+ function seek(t){now=t;part=-1;beat=null;scored=false;V.notes.forEach(n=>{n.done=n.t<t-.01;n.hit=false;n.skipped=n.done});$("fb").textContent="";draw()}
+ V.parts.forEach(p=>{const b=document.createElement("button");b.textContent=p.label;b.onclick=()=>{seek(p.at);audio();setPlaying(true)};$("chap").appendChild(b)});
+ $("pp").onclick=()=>{audio();if(!playing&&now>=V.end)seek(0);if(!playing)part=-1;setPlaying(!playing)};
+ $("voice").onclick=()=>{$("voice").setAttribute("aria-pressed",!on("voice"));if(!on("voice"))try{speechSynthesis.cancel()}catch(e){}};
+ $("wait").onclick=()=>$("wait").setAttribute("aria-pressed",!on("wait"));
+ $("seek").oninput=()=>seek(+$("seek").value);
+ onNote=(m,t,src)=>{if(!playing)return;const n=V.notes.find(n=>n.you&&!n.done&&n.n===m&&Math.abs(n.t-now+(src==="mic"?.15:0))<.35);if(!n)return;
+  n.done=n.hit=true;if(src==="mic")V.notes.forEach(o=>{if(o.you&&o.t===n.t&&o.n>m&&(o.n-m)%12===0)o.done=o.hit=true});$("fb").className="good";$("fb").textContent="Got "+name(m)+"."};
+ function draw(){const w=cv.clientWidth,h=260,r=window.devicePixelRatio||1;if(cv.width!==Math.round(w*r)){cv.width=Math.round(w*r);cv.height=h*r}
+  const g=cv.getContext("2d"),px=70;g.setTransform(r,0,0,r,0,0);g.clearRect(0,0,w,h);
+  g.fillStyle="#ffc93c";g.fillRect(0,h-4,w,4);
+  for(const n of V.notes){const bottom=h-4-(n.t-now)*px,len=Math.max(14,n.d*px-4);if(bottom<0||bottom-len>h)continue;const k=keyEls[n.n];
+   g.fillStyle=n.hit?"#5fd39b":n.done&&n.you&&!n.skipped?"#ff8a80":n.you?"#ffc93c":"#98a6ff";
+   g.fillRect(k.offsetLeft+2,bottom-len,k.offsetWidth-4,len);g.fillStyle="#0f1230";g.font="bold 13px Verdana";g.textAlign="center";g.fillText(name(n.n),k.offsetLeft+k.offsetWidth/2,bottom-5)}
+  const p=V.parts[part];g.fillStyle="#fff";g.textAlign="left";g.font="bold 16px Verdana";if(p)g.fillText(p.label,12,22);
+  if(p&&p.spb){const left=p.at+4*p.spb+1.5-now;if(left>0&&left<=4*p.spb){g.textAlign="center";g.font="bold 64px Verdana";g.fillText(Math.ceil(left/p.spb),w/2,h/2)}}}
+ function score(){const mine=V.notes.filter(n=>n.you&&!n.skipped),hit=mine.filter(n=>n.hit).length;if(!mine.length){$("fb").textContent="Play a turn section to get a score.";return}
+  const acc=hit/mine.length;$("fb").className=acc>=.8?"good":"bad";$("fb").textContent=`${hit} of ${mine.length} notes. `+(acc>=.8?"Lesson passed.":"Press Play slowly and try again with Wait for me on.");
+  if(mine.length>=V.notes.filter(n=>n.you).length*.4)record({id:"video"+i,skill:"repertoire"},acc)}
+ function frame(t){if(my!==run)return;const dt=Math.min(.05,(t-last)/1000||0);last=t;
+  if(playing){let next=now+dt*+$("spd").value;
+   const due=on("wait")&&V.notes.find(n=>n.you&&!n.done&&n.t<=next);
+   if(due){next=Math.max(now,due.t);$("fb").className="";$("fb").textContent="Waiting for "+V.notes.filter(n=>n.t===due.t&&!n.done).map(n=>name(n.n)).join(" and ")+"."}
+   now=next;
+   let k=-1;V.parts.forEach((p,j)=>{if(p.at<=now)k=j});
+   if(k!==part){part=k;const p=V.parts[k];$("cap").textContent=p.text;if(on("voice"))say(p.text)}
+   const p=V.parts[part];if(p.spb){const b=Math.floor((now-p.at-1.5)/p.spb);if(b>=0&&b<4&&b!==beat){beat=b;if(!micOn)click(0,b===0)}}
+   const lit=[];for(const n of V.notes){if(!n.you&&!n.done&&n.t<=now){n.done=true;tone(n.n,n.d*.85);flash(n.n)}
+     if(n.you&&!n.done&&now>n.t+(micOn?.55:.35))n.done=true;
+     if(!n.done&&n.t-now<.5)lit.push(n.n);if(!n.you&&now>=n.t&&now<n.t+n.d)quietUntil=performance.now()+400}
+   hint(part===0?V.first:lit);
+   if("speechSynthesis" in window&&speechSynthesis.speaking)quietUntil=performance.now()+300;
+   if(now>=V.end){now=V.end;setPlaying(false);if(!scored){scored=true;score()}}
+   $("seek").value=now}
+  draw();requestAnimationFrame(frame)}
+ document.addEventListener("visibilitychange",function hide(){if(my!==run)return document.removeEventListener("visibilitychange",hide);if(document.hidden)setPlaying(false)});
+ kbw.scrollLeft=(kbw.scrollWidth-kbw.clientWidth)/2;requestAnimationFrame(frame);cv.scrollIntoView({block:"nearest"})}
+
+/* ---------- start ---------- */
+$("navLearn").onclick=home;$("navSongs").onclick=songs;$("navVideo").onclick=videoMenu;$("navProg").onclick=progress;$("navSet").onclick=setup;
+let lastAct=Date.now();["pointerdown","keydown"].forEach(t=>addEventListener(t,()=>lastAct=Date.now()));
+setInterval(()=>{if(S.p&&!document.hidden&&Date.now()-lastAct<60000){S.secs+=15;save()}},15000);
+buildKb();
+load().then(()=>{if(S.p)document.body.classList.toggle("young",S.p.age<8);status();home()});
+</script>
+</body>
+</html>
